@@ -37,7 +37,7 @@ GEN_GPU_SRC	:=				# .cu files
 
 # You can modify these variables, some will be appended to by the runtime makefile
 INC_FLAGS	?=
-CC_FLAGS	?=
+CC_FLAGS	?= -DRESTRICT_KEYWORD
 NVCC_FLAGS	?=
 GASNET_FLAGS	?=
 LD_FLAGS	?=
@@ -54,7 +54,7 @@ usage:
 
 ifdef LG_RT_DIR
 include $(LG_RT_DIR)/runtime.mk
-$(GEN_OBJS): clean
+$(GEN_OBJS): #clean
 else
 clean:
 endif

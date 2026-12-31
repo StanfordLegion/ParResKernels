@@ -38,430 +38,430 @@ PURPOSE: This program tests the efficiency with which a square matrix
          can be transposed and stored in another matrix. The matrices
          are distributed identically.
 
-USAGE:   Program input is three command line arguments that give the
-         matrix order, the number of times to repeat the operation
-         (iterations), and the number of threads to use:
+USAGE:   Program input is the number of threads per rank, the number of
+         times to repeat the operation (iterations), and the matrix order:
 
-         <progname> <# threads> <matrix_size> <# iterations> <tile size>
+         <progname> <# threads> <# iterations> <matrix order> [tile size]
+                    [-warmup <# iterations>]
+
+         Each rank has a block of the columns of both matrices and each
+         block is divided into one strip of columns per thread.
 
          An optional parameter specifies the tile size used to divide the
          individual matrix blocks for improved cache and TLB performance.
+
+         Another optional parameter specifies the number of untimed
+         iterations to run first.
 
          The output consists of diagnostics to make sure the
          transpose worked and timing statistics.
 
 HISTORY: Written by Abdullah Kayi, May 2015.
+         Rewritten to use control replication with index launches over
+         partitions of the columns and the rows, Dec 2026.
 
 *******************************************************************/
 #include "../../include/par-res-kern_legion.h"
 
-#include <sys/time.h>
-#define  USEC_TO_SEC   1.0e-6    /* to convert microsecs to secs */
-#include "default_mapper.h"
+#define EPSILON 1.e-8
 
 enum TaskIDs {
   TASKID_TOPLEVEL = 1,
-  TASKID_INITIALIZE_A,
-  TASKID_INITIALIZE_B,
+  TASKID_INITIALIZE,
   TASKID_TRANSPOSE,
+  TASKID_INC,
   TASKID_CHECK,
 };
 
 enum FieldIDs {
-  FID_X = 1,
-  FID_Y
+  FID_A,
+  FID_B,
 };
 
-struct BlockArgs {
+// A point (i, j) of a matrix is row i of column j
+enum PartitionIDs {
+  PID_COLUMNS,      // strips of columns, colored by (rank, thread)
+  PID_ROWS,         // strips of rows, colored by (rank, thread)
+  PID_RANK_COLUMNS, // blocks of columns, colored by rank
+  PID_RANK_ROWS,    // blocks of rows, colored by rank
+};
+
+enum TraceIDs {
+  TRACEID_ITERATION,
+};
+
+struct TransposeArgs {
   int order;
-  int tile_size;
-  int iterations;
-  int num_partitions;
+  int tileSize;
+  int numIterations;
 };
 
-double wtime() {
-  double time_seconds;
+template<PrivilegeMode MODE>
+using Accessor = FieldAccessor<MODE, double, 2, coord_t,
+                               Realm::AffineAccessor<double, 2, coord_t> >;
 
-  struct timeval  time_data; /* seconds since 0 GMT */
-
-  gettimeofday(&time_data,NULL);
-
-  time_seconds  = (double) time_data.tv_sec;
-  time_seconds += (double) time_data.tv_usec * USEC_TO_SEC;
-
-  return time_seconds;
-}
-
-void task_toplevel(const Task *task,
-                   const std::vector<PhysicalRegion> &regions,
-                   Context ctx, HighLevelRuntime *runtime)
+void top_level_task(const Task *task,
+                    const std::vector<PhysicalRegion> &regions,
+                    Context ctx, Runtime *runtime)
 {
-  int num_partitions, order, tile_size, iterations;
-
-  const InputArgs &inputs = HighLevelRuntime::get_input_args();
+  int order;
+  int num_ranks, threads;
+  int iterations;
+  int tileSize = 32;
+  int warmupIterations = 2;
 
   /*********************************************************************
   ** read and test input parameters
   *********************************************************************/
+  const InputArgs &inputs = Runtime::get_input_args();
 
-  if (inputs.argc < 5){
-    printf("Usage: %s  <# threads> <# iterations> <matrix order> <# partitions>[tile size]\n",
-           *inputs.argv);
-    exit(EXIT_FAILURE);
-  }
+  if (inputs.argc < 4)
+    ERROR_EXIT("Usage: %s <# threads> <# iterations> <matrix order> "
+               "[tile size] [-warmup <# iterations>]\n", *inputs.argv);
 
-  num_partitions = atoi((inputs.argv[1]));
-  if (num_partitions < 1){
-      printf("ERROR: partitions must be >= 1 : %d \n", num_partitions);
-      exit(EXIT_FAILURE);
-  }
+  threads = atoi(inputs.argv[1]);
+  if (threads < 1)
+    ERROR_EXIT("ERROR: threads must be >= 1 : %d \n", threads);
 
-  iterations  = atoi((inputs.argv[2]));
-  if (iterations < 1){
-      printf("ERROR: iterations must be >= 1 : %d \n",iterations);
-      exit(EXIT_FAILURE);
-  }
+  iterations = atoi(inputs.argv[2]);
+  if (iterations < 1)
+    ERROR_EXIT("ERROR: iterations must be >= 1 : %d \n", iterations);
 
   order = atoi(inputs.argv[3]);
-  if (order < 0){
-      printf("ERROR: Matrix Order must be greater than 0 : %d \n", order);
-      exit(EXIT_FAILURE);
+  if (order < 1)
+    ERROR_EXIT("ERROR: Matrix Order must be greater than 0 : %d \n", order);
+
+  // The arguments after the matrix order can also be flags
+  if ((inputs.argc > 4) && (sscanf(inputs.argv[4], "%d", &tileSize) == 1))
+  {
+    /* a non-positive tile size means no tiling of the local transpose */
+    if (tileSize <= 0) tileSize = order;
   }
 
-  if (inputs.argc >= 5) {
-      tile_size = atoi(inputs.argv[4]);
-  } else {
-      tile_size = order;
+  for (int idx = 4; idx < inputs.argc - 1; ++idx)
+    if (strcmp(inputs.argv[idx], "-warmup") == 0)
+      warmupIterations = atoi(inputs.argv[++idx]);
+  if (warmupIterations < 0)
+    ERROR_EXIT("ERROR: warmup iterations must be >= 0 : %d \n",
+               warmupIterations);
+
+  num_ranks = runtime->select_tunable_value(ctx,
+      DefaultMapper::DEFAULT_TUNABLE_NODE_COUNT).get_result<size_t>();
+
+  if (threads > order / num_ranks)
+    ERROR_EXIT("ERROR: matrix order %d should be at least # ranks %d "
+               "times # threads %d\n", order, num_ranks, threads);
+
+  LEGION_PRINT_ONCE(runtime, ctx, stdout,
+      "Parallel Research Kernels version %s\n"
+      "Legion matrix transpose: B = A^T\n"
+      "Number of ranks      = %d\n"
+      "Number of threads    = %d\n"
+      "Matrix order         = %d\n"
+      "Number of iterations = %d\n",
+      PRKVERSION, num_ranks, threads, order, iterations);
+  if (tileSize < order)
+  {
+    LEGION_PRINT_ONCE(runtime, ctx, stdout,
+        "Tile size            = %d\n", tileSize);
   }
-  /* a non-positive tile size means no tiling of the local transpose */
-  if (tile_size <=0) tile_size = order;
+  else
+  {
+    LEGION_PRINT_ONCE(runtime, ctx, stdout, "Untiled\n");
+  }
 
-  printf("Parallel Research Kernels version %s\n", PRKVERSION);
-  printf("Legion matrix transpose: B = A^T\n");
-  printf("Number of threads    = %d\n", num_partitions);
-  printf("Matrix order         = %d\n", order);
-  printf("Number of iterations = %d\n", iterations);
-  if ((tile_size > 0) && (tile_size < order))
-          printf("Tile size            = %d\n", tile_size);
-  else    printf("Untiled\n");
+  /*********************************************************************
+  ** Create the matrices and their partitions
+  *********************************************************************/
+  const Rect<2> launchRect(Point<2>(0, 0),
+                           Point<2>(num_ranks - 1, threads - 1));
+  const Rect<1> rankRect(0, num_ranks - 1);
 
-  BlockArgs args;
+  std::map<DomainPoint, Domain> columns, rows, rankColumns, rankRows;
+  for (int rank = 0; rank < num_ranks; ++rank)
+  {
+    const Rect<1> block = split(order, num_ranks, rank);
+    rankColumns[Point<1>(rank)] = Rect<2>(Point<2>(0, block.lo[0]),
+                                          Point<2>(order - 1, block.hi[0]));
+    rankRows[Point<1>(rank)] = Rect<2>(Point<2>(block.lo[0], 0),
+                                       Point<2>(block.hi[0], order - 1));
+
+    const int size = block.hi[0] - block.lo[0] + 1;
+    for (int thread = 0; thread < threads; ++thread)
+    {
+      const Rect<1> strip = split(size, threads, thread);
+      const coord_t lo = block.lo[0] + strip.lo[0];
+      const coord_t hi = block.lo[0] + strip.hi[0];
+      columns[Point<2>(rank, thread)] = Rect<2>(Point<2>(0, lo),
+                                                Point<2>(order - 1, hi));
+      rows[Point<2>(rank, thread)] = Rect<2>(Point<2>(lo, 0),
+                                             Point<2>(hi, order - 1));
+    }
+  }
+
+  IndexSpace is = runtime->create_index_space(ctx,
+      Rect<2>(Point<2>(0, 0), Point<2>(order - 1, order - 1)));
+  IndexSpace launchSpace = runtime->create_index_space(ctx, launchRect);
+  IndexSpace rankSpace = runtime->create_index_space(ctx, rankRect);
+
+  IndexPartition columnIp = runtime->create_partition_by_domain(ctx, is,
+      columns, launchSpace, false/*intersect*/, LEGION_DISJOINT_COMPLETE_KIND,
+      PID_COLUMNS);
+  IndexPartition rowIp = runtime->create_partition_by_domain(ctx, is,
+      rows, launchSpace, false/*intersect*/, LEGION_DISJOINT_COMPLETE_KIND,
+      PID_ROWS);
+  // These partitions are only used by the mapper
+  runtime->create_partition_by_domain(ctx, is, rankColumns, rankSpace,
+      false/*intersect*/, LEGION_DISJOINT_COMPLETE_KIND, PID_RANK_COLUMNS);
+  runtime->create_partition_by_domain(ctx, is, rankRows, rankSpace,
+      false/*intersect*/, LEGION_DISJOINT_COMPLETE_KIND, PID_RANK_ROWS);
+
+  FieldSpace fs = runtime->create_field_space(ctx);
+  {
+    FieldAllocator allocator = runtime->create_field_allocator(ctx, fs);
+    allocator.allocate_field(sizeof(double), FID_A);
+    allocator.allocate_field(sizeof(double), FID_B);
+  }
+  LogicalRegion lr = runtime->create_logical_region(ctx, is, fs);
+  LogicalPartition columnLp = runtime->get_logical_partition(ctx, lr, columnIp);
+  LogicalPartition rowLp = runtime->get_logical_partition(ctx, lr, rowIp);
+
+  /*********************************************************************
+  ** Initialize the matrices
+  *********************************************************************/
+  TransposeArgs args;
   args.order = order;
-  args.tile_size = tile_size;
-  args.iterations = iterations;
-  args.num_partitions = num_partitions;
+  args.tileSize = tileSize;
+  args.numIterations = iterations + warmupIterations;
+  const TaskArgument taskArg(&args, sizeof(args));
+  const ArgumentMap argMap;
 
-  /*********************************************************************
-  ** Create index/field space and logical regions for the input/output matrix
-  *********************************************************************/
-
-  // Using the same 1-D approach in the serial code to contain 2-D matrix
-  Rect<1> elem_rect(Point<1>(0),Point<1>(order*order-1));
-  Domain domain = Domain::from_rect<1>(elem_rect);
-  IndexSpace is = runtime->create_index_space(ctx, domain);
-
-  FieldSpace ifs = runtime->create_field_space(ctx);
   {
-    FieldAllocator allocator = runtime->create_field_allocator(ctx, ifs);
-    allocator.allocate_field(sizeof(double),FID_X);
+    IndexLauncher initLauncher(TASKID_INITIALIZE, launchSpace, taskArg, argMap);
+    initLauncher.add_region_requirement(
+        RegionRequirement(columnLp, 0, WRITE_DISCARD, EXCLUSIVE, lr));
+    initLauncher.add_field(0, FID_A);
+    initLauncher.add_field(0, FID_B);
+    runtime->execute_index_space(ctx, initLauncher);
   }
 
-  FieldSpace ofs = runtime->create_field_space(ctx);
+  /*********************************************************************
+  ** Run the transpose
+  *********************************************************************/
+  // Every thread adds the transpose of its strip of rows of A to its strip
+  // of columns of B. The rows cross the columns of all the ranks.
+  IndexLauncher transposeLauncher(TASKID_TRANSPOSE, launchSpace, taskArg,
+                                  argMap);
+  transposeLauncher.add_region_requirement(
+      RegionRequirement(rowLp, 0, READ_ONLY, EXCLUSIVE, lr));
+  transposeLauncher.add_field(0, FID_A);
+  transposeLauncher.add_region_requirement(
+      RegionRequirement(columnLp, 0, READ_WRITE, EXCLUSIVE, lr));
+  transposeLauncher.add_field(1, FID_B);
+
+  IndexLauncher incLauncher(TASKID_INC, launchSpace, taskArg, argMap);
+  incLauncher.add_region_requirement(
+      RegionRequirement(columnLp, 0, READ_WRITE, EXCLUSIVE, lr));
+  incLauncher.add_field(0, FID_A);
+
+  Future tsStart;
+  for (int iter = 0; iter < args.numIterations; ++iter)
   {
-    FieldAllocator allocator = runtime->create_field_allocator(ctx, ofs);
-    allocator.allocate_field(sizeof(double),FID_Y);
+    // Start the timer once all the warmup iterations are done
+    if (iter == warmupIterations)
+      tsStart = runtime->get_current_time_in_microseconds(ctx,
+          runtime->issue_execution_fence(ctx));
+
+    runtime->begin_trace(ctx, TRACEID_ITERATION);
+    runtime->execute_index_space(ctx, transposeLauncher);
+    runtime->execute_index_space(ctx, incLauncher);
+    runtime->end_trace(ctx, TRACEID_ITERATION);
+  }
+  Future tsEnd = runtime->get_current_time_in_microseconds(ctx,
+      runtime->issue_execution_fence(ctx));
+
+  const double avgTime = 1.0E-06 *
+    (tsEnd.get_result<long long>() - tsStart.get_result<long long>()) /
+    iterations;
+
+  /*********************************************************************
+  ** Analyze and output results
+  *********************************************************************/
+  double abserr;
+  {
+    IndexLauncher checkLauncher(TASKID_CHECK, launchSpace, taskArg, argMap);
+    checkLauncher.add_region_requirement(
+        RegionRequirement(columnLp, 0, READ_ONLY, EXCLUSIVE, lr));
+    checkLauncher.add_field(0, FID_B);
+    abserr = runtime->execute_index_space(ctx, checkLauncher,
+        SumReduction<double>::REDOP_ID).get_result<double>();
   }
 
-  // Two logical regions with same index and field space
-  // holding the logical region for input and output matrices
-  LogicalRegion lr_a = runtime->create_logical_region(ctx, is, ifs);
-  LogicalRegion lr_b = runtime->create_logical_region(ctx, is, ofs);
-
-  /*********************************************************************
-  ** Create partitions for data level parallelism
-  *********************************************************************/
-  // Each partition will be associated with a unique color(unsigned int)
-  // Here Rect and Domain are used to depict our partitioning scheme
-  Rect<1> color_bounds(Point<1>(0),Point<1>(num_partitions-1));
-  Domain color_domain = Domain::from_rect<1>(color_bounds);
-
-  IndexPartition ip;
-  // Assuming evenly partitioned blocks here
-  // Blockify will evenly divide a rectangle into implicitly disjoint subsets
-  // containing the specified number of points in each block.
-  Blockify<1> coloring(order * order/num_partitions);
-  ip = runtime->create_index_partition(ctx, is, coloring);
-
-  LogicalPartition input_lp = runtime->get_logical_partition(ctx, lr_a, ip);
-  LogicalPartition output_lp = runtime->get_logical_partition(ctx, lr_b, ip);
-
-  /*********************************************************************
-  ** Launch sub-tasks for initialization
-  *********************************************************************/
-  // Create our launch domain same as color domain as we are going to
-  // launch one task for each partition
-  Domain launch_domain = color_domain;
-  ArgumentMap arg_map;
-
-  IndexLauncher init_a_launcher(TASKID_INITIALIZE_A, launch_domain,
-                                TaskArgument(NULL, 0), arg_map);
-  init_a_launcher.add_region_requirement(
-      RegionRequirement(input_lp, 0 /*projection ID*/,
-                        WRITE_DISCARD, EXCLUSIVE, lr_a));
-  init_a_launcher.region_requirements[0].add_field(FID_X);
-  runtime->execute_index_space(ctx, init_a_launcher);
-
-  IndexLauncher init_b_launcher(TASKID_INITIALIZE_B, launch_domain,
-                                TaskArgument(NULL, 0), arg_map);
-  init_b_launcher.add_region_requirement(
-      RegionRequirement(output_lp, 0 /*projection ID*/,
-                        WRITE_DISCARD, EXCLUSIVE, lr_b));
-  init_b_launcher.region_requirements[0].add_field(FID_Y);
-  runtime->execute_index_space(ctx, init_b_launcher);
-
-  /*********************************************************************
-  ** Launch sub-task for transpose
-  *********************************************************************/
-
-  IndexLauncher transpose_launcher(TASKID_TRANSPOSE, launch_domain,
-      TaskArgument(&args, sizeof(args)), arg_map);
-  transpose_launcher.add_region_requirement(
-      RegionRequirement(lr_a, 0/*projection ID*/,
-        READ_ONLY, EXCLUSIVE, lr_a));
-  transpose_launcher.region_requirements[0].add_field(FID_X);
-  transpose_launcher.add_region_requirement(
-      RegionRequirement(output_lp,  0/*projection ID*/,
-        READ_WRITE, EXCLUSIVE, lr_b));
-  transpose_launcher.region_requirements[1].add_field(FID_Y);
-
-  FutureMap fm = runtime->execute_index_space(ctx, transpose_launcher);
-  fm.wait_all_results();
-
-  typedef std::pair<double, double> pairdd;
-  double ts_start = DBL_MAX, ts_end = DBL_MIN;
-  std::pair<double, double> times(ts_start, ts_end);
-
-  for (GenericPointInRectIterator<1> pir(color_bounds); pir; pir++){
-    std::pair<double, double> times(fm.get_result<pairdd>(DomainPoint::from_point<1>(pir.p)));
-    ts_start = MIN(ts_start, times.first);
-    ts_end = MAX(ts_end, times.second);
-  }
-
-  double max_time = ts_end - ts_start;
-  double avg_time = max_time / iterations;
-
-  double bytes = 2.0 * sizeof(double) * order * order;
-  printf("Rate (MB/s): %lf Avg time (s): %lf\n", 1.0E-06 * bytes/avg_time, avg_time);
-
-  /*********************************************************************
-   ** Launch sub-task for results verification
-   *********************************************************************/
-
-  TaskLauncher check_launcher(TASKID_CHECK, TaskArgument(&args, sizeof(args)));
-  check_launcher.add_region_requirement(
-      RegionRequirement(lr_b, READ_ONLY, EXCLUSIVE, lr_b));
-  check_launcher.region_requirements[0].add_field(FID_Y);
-
-  runtime->execute_task(ctx, check_launcher);
-
-  /*********************************************************************
-  ** Do some clean-up
-  *********************************************************************/
-
-  runtime->destroy_logical_region(ctx, lr_a);
-  runtime->destroy_logical_region(ctx, lr_b);
-  runtime->destroy_field_space(ctx, ifs);
-  runtime->destroy_field_space(ctx, ofs);
+  runtime->destroy_logical_region(ctx, lr);
+  runtime->destroy_field_space(ctx, fs);
   runtime->destroy_index_space(ctx, is);
+  runtime->destroy_index_space(ctx, rankSpace);
+  runtime->destroy_index_space(ctx, launchSpace);
+
+  /* written so that NaN is an error */
+  if (!(abserr < EPSILON))
+    ERROR_EXIT("ERROR: Aggregate squared error %lf exceeds threshold %e\n",
+               abserr, EPSILON);
+
+  LEGION_PRINT_ONCE(runtime, ctx, stdout, "Solution validates\n");
+#ifdef VERBOSE
+  LEGION_PRINT_ONCE(runtime, ctx, stdout, "Squared errors: %f \n", abserr);
+#endif
+
+  const double bytes = 2.0 * sizeof(double) * order * order;
+  LEGION_PRINT_ONCE(runtime, ctx, stdout,
+      "Rate (MB/s): %lf Avg time (s): %lf\n",
+      1.0E-06 * bytes / avgTime, avgTime);
 }
 
-void init_a_task(const Task *task,
-                 const std::vector<PhysicalRegion> &regions,
-                 Context ctx, HighLevelRuntime *runtime)
+// The value that a point of A starts with
+static inline double initial_value(coord_t row, coord_t column, int order)
 {
-  // Check that the inputs look right since we have no
-  // static checking to help us out.
-  assert(regions.size() == 1);
-  assert(task->regions.size() == 1);
-  assert(task->regions[0].privilege_fields.size() == 1);
+  return (double)order * column + row;
+}
 
-  RegionAccessor<AccessorType::Generic, double> accessor_a =
-    regions[0].get_field_accessor(FID_X).typeify<double>();
+void init_task(const Task *task,
+               const std::vector<PhysicalRegion> &regions,
+               Context ctx, Runtime *runtime)
+{
+  const Accessor<LEGION_WRITE_DISCARD> accA(regions[0], FID_A);
+  const Accessor<LEGION_WRITE_DISCARD> accB(regions[0], FID_B);
+  const int order = ((const TransposeArgs*)task->args)->order;
+  const Rect<2> rect = regions[0].get_bounds<2, coord_t>().bounds;
 
-  Domain dom = runtime->get_index_space_domain(ctx,
-      task->regions[0].region.get_index_space());
-  Rect<1> rect = dom.get_rect<1>();
-
-  for (GenericPointInRectIterator<1> pir(rect); pir; pir++)
+  for (PointInRectIterator<2> pir(rect); pir(); pir++)
   {
-    accessor_a.write(DomainPoint::from_point<1>(pir.p), pir.p.x[0]);
+    accA[*pir] = initial_value(pir[0], pir[1], order);
+    accB[*pir] = 0.0;
   }
 }
 
-void init_b_task(const Task *task,
-                 const std::vector<PhysicalRegion> &regions,
-                 Context ctx, HighLevelRuntime *runtime)
+static inline void transpose(const double* RESTRICT a, double* RESTRICT b,
+                             coord_t strideA, coord_t strideB,
+                             coord_t rows, coord_t columns, coord_t tileSize)
 {
-  // Check that the inputs look right since we have no
-  // static checking to help us out.
-  assert(regions.size() == 1);
-  assert(task->regions.size() == 1);
-  assert(task->regions[0].privilege_fields.size() == 1);
-
-  RegionAccessor<AccessorType::Generic, double> accessor_b =
-    regions[0].get_field_accessor(FID_Y).typeify<double>();
-
-  Domain dom = runtime->get_index_space_domain(ctx,
-      task->regions[0].region.get_index_space());
-  Rect<1> rect = dom.get_rect<1>();
-
-  for (GenericPointInRectIterator<1> pir(rect); pir; pir++)
-  {
-    accessor_b.write(DomainPoint::from_point<1>(pir.p), 0.0);
-  }
+  for (coord_t jt = 0; jt < columns; jt += tileSize)
+    for (coord_t it = 0; it < rows; it += tileSize)
+      for (coord_t j = jt; j < MIN(columns, jt + tileSize); ++j)
+        for (coord_t i = it; i < MIN(rows, it + tileSize); ++i)
+          b[i + j * strideB] += a[j + i * strideA];
 }
 
-std::pair<double, double> transpose_task(const Task *task,
+void transpose_task(const Task *task,
                     const std::vector<PhysicalRegion> &regions,
-                    Context ctx, HighLevelRuntime *runtime)
+                    Context ctx, Runtime *runtime)
 {
-  assert(regions.size() == 2);
-  assert(task->regions.size() == 2);
-  assert(task->arglen == sizeof(BlockArgs));
-  BlockArgs args = *static_cast<const BlockArgs *>(task->args);
-  int n = args.order;
-  int iterations = args.iterations;
-  int blocks = args.tile_size;
-  int num_partitions = args.num_partitions;
-  int tiling = (blocks > 0) && (blocks < n);
+  const Accessor<LEGION_READ_ONLY> accA(regions[0], FID_A);
+  const Accessor<LEGION_READ_WRITE> accB(regions[1], FID_B);
+  const Rect<2> rectA = regions[0].get_bounds<2, coord_t>().bounds;
+  const Rect<2> rectB = regions[1].get_bounds<2, coord_t>().bounds;
 
-  RegionAccessor<AccessorType::Generic, double> acc_a =
-    regions[0].get_field_accessor(FID_X).typeify<double>();
+  // get raw pointers
+  size_t stridesA[2], stridesB[2];
+  const double* a = accA.ptr(rectA, stridesA);
+  double* b = accB.ptr(rectB, stridesB);
+  assert((stridesA[0] == 1) && (stridesB[0] == 1));
 
-  RegionAccessor<AccessorType::Generic, double> acc_b =
-    regions[1].get_field_accessor(FID_Y).typeify<double>();
-
-  Domain dom_a = runtime->get_index_space_domain(ctx,
-      task->regions[0].region.get_index_space());
-  Domain dom_b = runtime->get_index_space_domain(ctx,
-      task->regions[1].region.get_index_space());
-
-  Rect<1> rect_a = dom_a.get_rect<1>();
-  Rect<1> rect_b = dom_b.get_rect<1>();
-
-  double ts_start = DBL_MAX; 
-  double ts_end = DBL_MIN;
-  double* a = 0;
-  double* b = 0;
-
-  {
-    Rect<1> subrect_a; ByteOffset offsets_a[1];
-    a = acc_a.raw_rect_ptr<1>(rect_a, subrect_a, offsets_a);
-    assert(rect_a == subrect_a);
-    Rect<1> subrect_b; ByteOffset offsets_b[1];
-    b = acc_b.raw_rect_ptr<1>(rect_b, subrect_b, offsets_b);
-    assert(rect_b == subrect_b);
-  }
-
-  int blockx = n / num_partitions;
-  int MYTHREAD = task->index_point.point_data[0];
-  int colstart = blockx * MYTHREAD;
-  int myoffset_b = blockx * n * MYTHREAD;
-
-  for (int iter = 0; iter<=iterations; iter++)
-  {
-    if (iter == 1)
-      ts_start = wtime();
-    int local_idx = 0;
-
-    if(!tiling){
-      for (int j = colstart; j < colstart+blockx; j++) {
-        for (int i = 0; i < n; i++){
-          b[local_idx++] += a[j+i*n];
-          a[j+i*n] += 1.0;
-        }
-      }
-    }
-    else {
-      for (int j = colstart; j < colstart+blockx; j+=blocks) {
-        for (int i = 0; i < n; i+=blocks)
-          for (int jj = j; jj < MIN(colstart+blockx, j+blocks); jj++)
-            for (int ii = i; ii < MIN(n, i+blocks); ii++)
-            {
-              b[ii+jj*n-myoffset_b] += a[jj+ii*n];
-              a[jj+ii*n] += 1.0;
-            }
-      }
-    }
-  }
-
-  ts_end = wtime();
-
-  return std::pair<double, double>(ts_start, ts_end);
+  transpose(a, b, stridesA[1], stridesB[1],
+            rectB.hi[0] - rectB.lo[0] + 1, rectB.hi[1] - rectB.lo[1] + 1,
+            ((const TransposeArgs*)task->args)->tileSize);
 }
 
-void check_task(const Task *task,
-                const std::vector<PhysicalRegion> &regions,
-                Context ctx, HighLevelRuntime *runtime)
+void inc_task(const Task *task,
+              const std::vector<PhysicalRegion> &regions,
+              Context ctx, Runtime *runtime)
 {
-  assert(regions.size() == 1);
-  assert(task->regions.size() == 1);
-  assert(task->arglen == sizeof(BlockArgs));
-  BlockArgs args = *static_cast<const BlockArgs *>(task->args);
-  int n = args.order;
-  int iterations = args.iterations;
+  const Accessor<LEGION_READ_WRITE> acc(regions[0], FID_A);
+  const Rect<2> rect = regions[0].get_bounds<2, coord_t>().bounds;
 
-  RegionAccessor<AccessorType::Generic, double> acc_b =
-    regions[0].get_field_accessor(FID_Y).typeify<double>();
+  size_t strides[2];
+  double* a = acc.ptr(rect, strides);
+  assert(strides[0] == 1);
+  const coord_t rows = rect.hi[0] - rect.lo[0] + 1;
+  const coord_t columns = rect.hi[1] - rect.lo[1] + 1;
 
-  Domain dom = runtime->get_index_space_domain(ctx,
-      task->regions[0].region.get_index_space());
-  Rect<1> rect = dom.get_rect<1>();
+  for (coord_t j = 0; j < columns; ++j)
+    for (coord_t i = 0; i < rows; ++i)
+      a[i + j * strides[1]] += 1.0;
+}
+
+double check_task(const Task *task,
+                  const std::vector<PhysicalRegion> &regions,
+                  Context ctx, Runtime *runtime)
+{
+  const Accessor<LEGION_READ_ONLY> acc(regions[0], FID_B);
+  const TransposeArgs *args = (const TransposeArgs*)task->args;
+  const Rect<2> rect = regions[0].get_bounds<2, coord_t>().bounds;
+
+  // A is incremented after every iteration
+  const double iterations = args->numIterations;
+  const double addit = iterations * (iterations - 1.0) / 2.0;
 
   double abserr = 0.0;
-  double epsilon=1.e-8; /* error tolerance */
+  for (PointInRectIterator<2> pir(rect); pir(); pir++)
+    abserr += ABS(acc[*pir] -
+        (initial_value(pir[1], pir[0], args->order) * iterations + addit));
+  return abserr;
+}
 
-  double addit = ((double)(iterations+1) * (double) (iterations))/2.0;
+static void register_mappers(Machine machine, Runtime *runtime,
+                             const std::set<Processor> &local_procs)
+{
+  std::map<Color, Color> rankPartitions;
+  rankPartitions[PID_COLUMNS] = PID_RANK_COLUMNS;
+  rankPartitions[PID_ROWS] = PID_RANK_ROWS;
 
-  for (GenericPointInRectIterator<1> pir(rect); pir; pir++) {
-    int index_b = pir.p.x[0];
-    int i = index_b / n;
-    int j = index_b % n;
-    Point<1> p_b(index_b);
-    double value = acc_b.read(DomainPoint::from_point<1>(p_b));
-    abserr += ABS(value - (double)((j*n + i)*(iterations+1)+addit));
-  }
-
-#ifdef VERBOSE
-  printf("Sum of absolute differences: %f\n",abserr);
-#endif
-
-  if (abserr < epsilon) {
-    printf("Solution validates\n");
-#ifdef VERBOSE
-    printf("Squared errors: %f \n", abserr);
-#endif
-  }
-  else {
-    printf("ERROR: Aggregate squared error %lf exceeds threshold %e\n",
-        abserr, epsilon);
-    exit(EXIT_FAILURE);
+  for (std::set<Processor>::const_iterator it = local_procs.begin();
+        it != local_procs.end(); it++)
+  {
+    RankMapper* mapper = new RankMapper(runtime->get_mapper_runtime(),
+        machine, *it, "transpose_mapper", rankPartitions);
+    runtime->replace_default_mapper(mapper, *it);
   }
 }
 
 int main(int argc, char **argv)
 {
-  HighLevelRuntime::set_top_level_task_id(TASKID_TOPLEVEL);
-  HighLevelRuntime::register_legion_task<task_toplevel>(TASKID_TOPLEVEL,
-      Processor::LOC_PROC, true/*single*/, false/*index*/);
-  HighLevelRuntime::register_legion_task<init_a_task>(TASKID_INITIALIZE_A,
-      Processor::LOC_PROC, true/*single*/, true/*index*/);
-  HighLevelRuntime::register_legion_task<init_b_task>(TASKID_INITIALIZE_B,
-      Processor::LOC_PROC, true/*single*/, true/*index*/);
-  HighLevelRuntime::register_legion_task<std::pair<double,double>, transpose_task>(TASKID_TRANSPOSE,
-      Processor::LOC_PROC, true/*single*/, true/*index*/);
-  HighLevelRuntime::register_legion_task<check_task>(TASKID_CHECK,
-      Processor::LOC_PROC, true/*single*/, false/*index*/);
+  Runtime::set_top_level_task_id(TASKID_TOPLEVEL);
+  {
+    TaskVariantRegistrar registrar(TASKID_TOPLEVEL, "top_level");
+    registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
+    registrar.set_inner();
+    registrar.set_replicable();
+    Runtime::preregister_task_variant<top_level_task>(registrar, "top_level");
+  }
+  {
+    TaskVariantRegistrar registrar(TASKID_INITIALIZE, "init");
+    registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
+    registrar.set_leaf();
+    Runtime::preregister_task_variant<init_task>(registrar, "init");
+  }
+  {
+    TaskVariantRegistrar registrar(TASKID_TRANSPOSE, "transpose");
+    registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
+    registrar.set_leaf();
+    Runtime::preregister_task_variant<transpose_task>(registrar, "transpose");
+  }
+  {
+    TaskVariantRegistrar registrar(TASKID_INC, "inc");
+    registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
+    registrar.set_leaf();
+    Runtime::preregister_task_variant<inc_task>(registrar, "inc");
+  }
+  {
+    TaskVariantRegistrar registrar(TASKID_CHECK, "check");
+    registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
+    registrar.set_leaf();
+    Runtime::preregister_task_variant<double, check_task>(registrar, "check");
+  }
 
-  HighLevelRuntime::start(argc, argv);
+  Runtime::preregister_sharding_functor(RankShardingFunctor::ID,
+                                        new RankShardingFunctor());
+  Runtime::add_registration_callback(register_mappers);
+  return Runtime::start(argc, argv);
 }
